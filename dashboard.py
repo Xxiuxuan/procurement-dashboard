@@ -9,12 +9,84 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timedelta, date
 import os
+import sys
 
-# 数据库路径：优先从环境变量读取（Streamlit Cloud），否则用本地配置
+# 数据库路径
+DB_PATH = os.environ.get("DB_PATH", "procurement.db")
+
+# 尝试从 config.py 加载（本地开发），失败则尝试 Streamlit secrets
 try:
-    from config import DB_PATH
+    from config import DB_PATH as _db_path
+    DB_PATH = _db_path
 except ImportError:
-    DB_PATH = os.environ.get("DB_PATH", "procurement.db")
+    pass
+
+# ================================================================
+# 云环境自动同步
+# ================================================================
+def auto_sync_if_needed():
+    """如果数据库不存在，尝试从金蝶 ERP 同步数据"""
+    if os.path.exists(DB_PATH):
+        return
+
+    # 从 Streamlit secrets 读取金蝶凭证
+    base_url = st.secrets.get("BASE_URL", "")
+    acctid = st.secrets.get("ACCTID", "")
+    username = st.secrets.get("USERNAME", "")
+    password = st.secrets.get("PASSWORD", "")
+
+    if not all([base_url, acctid, username, password]):
+        st.warning("数据库未初始化且未配置 Streamlit Secrets。请在 Streamlit Cloud 设置中配置凭证，或本地运行 fetch_data.py 同步数据。")
+        return
+
+    try:
+        # 动态导入同步模块
+        sys.path.insert(0, os.path.dirname(__file__))
+        from kingdee_api import KingdeeClient
+        from fetch_data import init_db, save_to_db
+
+        with st.spinner("首次启动，正在从金蝶同步数据..."):
+            client = KingdeeClient(base_url, acctid, username, password)
+            if not client.login():
+                st.error("金蝶登录失败，请检查 Secrets 中的凭证")
+                return
+
+            init_db()
+            conn = sqlite3.connect(DB_PATH)
+
+            tasks = [
+                ("供应商", "suppliers", client.get_suppliers()),
+                ("物料", "materials", client.get_materials()),
+                ("采购订单", "purchase_orders",
+                 client.query_all("PUR_PurchaseOrder",
+                     "FBillNo,FDate,FSupplierId.FName,FSupplierId.FNumber,"
+                     "FMaterialId.FName,FMaterialId.FNumber,FMaterialId.FSpecification,"
+                     "FQty,FPrice,FAmount,"
+                     "FDocumentStatus,FCloseStatus,"
+                     "FPurchaserId.FName,FPurchaseDeptId.FName",
+                     "FDate >= '2024-01-01'", "FDate DESC", 500)),
+                ("采购入库单", "receive_bills",
+                 client.query_all("PUR_ReceiveBill",
+                     "FBillNo,FDate,FSupplierId.FName,FMaterialId.FName,FMaterialId.FNumber,"
+                     "FStockQty,FAmount,FPrice,FStockId.FName,FStockOrgId.FName",
+                     "FDate >= '2024-01-01'", "FDate DESC", 500)),
+            ]
+
+            for name, table, rows in tasks:
+                count = save_to_db(table, rows, conn)
+                conn.commit()
+                conn.execute(
+                    "INSERT INTO sync_log (form_name, rows_count, status, message, sync_time) VALUES (?,?,?,?,?)",
+                    (name, count, "success", "", datetime.now().isoformat()),
+                )
+                conn.commit()
+
+            conn.close()
+            st.success(f"数据同步完成！")
+            st.cache_data.clear()
+            st.rerun()
+    except Exception as e:
+        st.error(f"自动同步失败: {e}")
 
 # ================================================================
 # 页面配置
@@ -212,6 +284,9 @@ def get_trend_group(df: pd.DataFrame, period: str) -> pd.DataFrame:
 
 def main():
     st.markdown(CARD_CSS, unsafe_allow_html=True)
+
+    # 云环境自动同步
+    auto_sync_if_needed()
 
     # ---- 加载数据 ----
     try:
